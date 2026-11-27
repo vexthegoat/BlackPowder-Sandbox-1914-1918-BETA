@@ -1,0 +1,6 @@
+{
+  "name": "No Man's Land: 1916 Tactical Sandbox",
+  "description": "A 2D/3D WW1 battlefield sandbox featuring destructible 3D terrain, trench fortifications, modular weapon customization, realistic zone health, animated infantry, artillery ragdoll physics, and interactive weather.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
