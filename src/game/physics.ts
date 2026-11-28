@@ -127,9 +127,34 @@ export function getUnitStandHeight(
     const sin = Math.sin(-f.rotation);
     const lx = (x - f.x) * cos - (z - f.z) * sin;
     const lz = (x - f.x) * sin + (z - f.z) * cos;
-    if (Math.abs(lx) <= f.length * 0.5 && Math.abs(lz) <= 1.32) {
+    const halfLen = f.length * 0.5;
+    const absLz = Math.abs(lz);
+    if (Math.abs(lx) <= halfLen + 0.35 && absLz <= 1.85) {
       const duckboardTop = f.y - 0.56;
-      if (h < duckboardTop) h = duckboardTop;
+      // Lower parapet berm slightly at ladder pass-through slots for smooth climbing
+      const onFrontLadder =
+        lz > 0 &&
+        (Math.abs(lx + Math.min(2.1, halfLen * 0.5)) < 0.65 ||
+          Math.abs(lx - Math.min(2.1, halfLen * 0.5)) < 0.65);
+      const onRearLadder = lz < 0 && Math.abs(lx) < 0.65;
+      if ((onFrontLadder || onRearLadder) && absLz > 1.25) {
+        h = Math.min(h, f.y + 0.14);
+      }
+
+      if (absLz <= 0.95) {
+        if (h < duckboardTop) h = duckboardTop;
+      } else {
+        // Smooth ladder / firestep climb transition between duckboard (-0.56) and rim height
+        const t = Math.min(1, Math.max(0, (absLz - 0.95) / 0.9));
+        const smooth = t * t * (3 - 2 * t);
+        const targetOuter = Math.max(duckboardTop, h);
+        const blended = duckboardTop + (targetOuter - duckboardTop) * smooth;
+        if (absLz <= 1.32) {
+          h = Math.max(blended, duckboardTop);
+        } else {
+          h = blended;
+        }
+      }
     }
   }
   return h;
@@ -606,7 +631,7 @@ export function detectArtilleryThreat(
   }
 
   if (enemyArtilleryCount > 0) {
-    // Only split when friendly ground units are bunched within 6.8m
+    // Only split when friendly ground units are bunched tightly within 5.2m
     let closeAllies = 0;
     let centerX = 0;
     let centerZ = 0;
@@ -621,7 +646,7 @@ export function detectArtilleryThreat(
         a.action !== 'ragdoll'
       ) {
         const d = Math.hypot(a.x - unit.x, a.z - unit.z);
-        if (d < 6.8) {
+        if (d < 5.2) {
           closeAllies++;
           centerX += a.x;
           centerZ += a.z;
@@ -633,7 +658,7 @@ export function detectArtilleryThreat(
         underThreat: true,
         threatX: centerX / closeAllies,
         threatZ: centerZ / closeAllies,
-        severity: 0.78,
+        severity: 0.72,
       };
     }
   }
@@ -776,8 +801,34 @@ export function computeUnitAISteering(
     ? detectArtilleryThreat(unit, allUnits, projectiles)
     : { underThreat: false, threatX: 0, threatZ: 0, severity: 0 };
 
-  const desiredSpacing = threat.underThreat ? 7.2 : 1.75;
-  const repulseStrength = threat.underThreat ? 2.4 : 0.75;
+  // Check whether enemy artillery exists on map so spaced squads maintain gentle ~6m separation without bouncing back
+  let enemyArtilleryPresent = false;
+  if (aiArtillerySplit && unit.kind !== 'artillery' && unit.kind !== 'mortar') {
+    for (let i = 0; i < allUnits.length; i++) {
+      const a = allUnits[i];
+      if (
+        a.faction !== unit.faction &&
+        a.action !== 'dead' &&
+        a.action !== 'dying' &&
+        a.action !== 'ragdoll' &&
+        (a.kind === 'artillery' || a.kind === 'mortar')
+      ) {
+        enemyArtilleryPresent = true;
+        break;
+      }
+    }
+  }
+
+  const desiredSpacing = threat.underThreat
+    ? 6.2
+    : enemyArtilleryPresent || unit.artillerySplitTimer > 0
+      ? 6.0
+      : 1.75;
+  const repulseStrength = threat.underThreat
+    ? 1.45
+    : enemyArtilleryPresent || unit.artillerySplitTimer > 0
+      ? 0.9
+      : 0.75;
 
   let repX = 0;
   let repZ = 0;
@@ -802,7 +853,8 @@ export function computeUnitAISteering(
     }
   }
 
-  if (threat.underThreat && threat.severity >= 0.7) {
+  if (threat.underThreat && threat.severity >= 0.9) {
+    // Urgent scatter away from incoming airborne shell
     splitting = true;
     const fdx = unit.x - threat.threatX;
     const fdz = unit.z - threat.threatZ;
@@ -814,6 +866,20 @@ export function computeUnitAISteering(
       const angle = (unit.id.charCodeAt(0) % 6) * (Math.PI / 3);
       dirX += Math.cos(angle) * 1.65;
       dirZ += Math.sin(angle) * 1.65;
+    }
+  } else if (threat.underThreat && threat.severity >= 0.7) {
+    // Radial separation away from bunched teammate without reversing forward assault
+    splitting = true;
+    const fdx = unit.x - threat.threatX;
+    const fdz = unit.z - threat.threatZ;
+    const fd = Math.hypot(fdx, fdz);
+    if (fd > 0.05) {
+      dirX += (fdx / fd) * 0.75;
+      dirZ += (fdz / fd) * 0.75;
+    } else {
+      const angle = (unit.id.charCodeAt(0) % 6) * (Math.PI / 3);
+      dirX += Math.cos(angle) * 0.75;
+      dirZ += Math.sin(angle) * 0.75;
     }
   } else if (threat.underThreat) {
     splitting = Math.hypot(repX, repZ) > 0.25;
@@ -830,13 +896,20 @@ export function computeUnitAISteering(
     const tx = target.x - unit.x;
     const tz = target.z - unit.z;
     const dist = Math.hypot(tx, tz) || 1;
-    const engageDist = unit.stats.range * 0.78;
-    if (dist > engageDist) {
-      dirX += (tx / dist) * 0.95;
-      dirZ += (tz / dist) * 0.95;
-    } else if (unit.kind === 'assault' && dist > 3.5) {
-      dirX += (tx / dist) * 0.85;
-      dirZ += (tz / dist) * 0.85;
+    const closeCombatDist =
+      unit.kind === 'artillery' || unit.kind === 'mortar'
+        ? unit.stats.range * 0.78
+        : unit.kind === 'assault'
+          ? 3.8
+          : unit.kind === 'machinegunner'
+            ? 9.5
+            : 5.5;
+    const inForwardOrEnemyTrench =
+      unit.inTrench &&
+      (dist <= 18.0 || (unit.faction === 'entente' ? unit.x > -4 : unit.x < 4));
+    if (!inForwardOrEnemyTrench && dist > closeCombatDist) {
+      dirX += (tx / dist) * 1.1;
+      dirZ += (tz / dist) * 1.1;
     }
   }
 
@@ -857,7 +930,7 @@ export function computeUnitAISteering(
       const toObsX = o.x - unit.x;
       const toObsZ = o.z - unit.z;
       const dist = Math.hypot(toObsX, toObsZ);
-      const avoidRange = o.radius + 2.45;
+      const avoidRange = o.radius + 1.45;
       if (dist < avoidRange && dist > 0.01) {
         const nx = toObsX / dist;
         const nz = toObsZ / dist;
@@ -903,7 +976,7 @@ export function getBloodParticleCountForGore(gore: GoreLevel, baseCount: number)
   return baseCount;
 }
 
-export const WOUNDED_RESCUE_CHANCE = 0.2;
+export const WOUNDED_RESCUE_CHANCE = 0.45;
 
 function isInfantryKind(kind: Unit['kind']): boolean {
   return (

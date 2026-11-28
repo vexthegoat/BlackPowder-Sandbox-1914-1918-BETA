@@ -530,12 +530,21 @@ export function updateSoldierRigAnimation(
   unit: Unit,
   cameraQuaternion?: THREE.Quaternion,
   cameraRight?: THREE.Vector3,
+  dt = 1 / 60,
 ) {
-  rig.root.position.set(unit.x, unit.y, unit.z);
-  rig.helmetMesh.visible = unit.health.helmetIntact && unit.health.missingLimb !== 'head';
-
   const isAlive =
     unit.action !== 'dead' && unit.action !== 'dying' && unit.action !== 'ragdoll';
+  if (!rig.root.userData.posInit || !isAlive || unit.action === 'being_carried') {
+    rig.root.position.set(unit.x, unit.y, unit.z);
+    rig.root.userData.posInit = true;
+  } else {
+    rig.root.position.x = unit.x;
+    rig.root.position.z = unit.z;
+    const yBlend = 1 - Math.exp(-Math.min(0.08, dt) * 16);
+    rig.root.position.y += (unit.y - rig.root.position.y) * yBlend;
+  }
+  rig.helmetMesh.visible = unit.health.helmetIntact && unit.health.missingLimb !== 'head';
+
   rig.officerAuraRing.visible = unit.kind === 'officer' && isAlive;
 
   // Dismemberment visibility
@@ -668,16 +677,27 @@ export function updateSoldierRigAnimation(
     return;
   }
 
-  rig.bodyPivot.rotation.set(0, 0, 0);
+  const poseAlpha = 1 - Math.exp(-Math.min(0.08, dt) * 18);
+  const smoothLeg = (targetL: number, targetR: number) => {
+    rig.leftLeg.rotation.z += (targetL - rig.leftLeg.rotation.z) * poseAlpha;
+    rig.rightLeg.rotation.z += (targetR - rig.rightLeg.rotation.z) * poseAlpha;
+  };
+  const smoothBody = (targetY: number, targetTilt: number) => {
+    rig.bodyPivot.position.y += (targetY - rig.bodyPivot.position.y) * poseAlpha;
+    rig.bodyPivot.rotation.set(
+      0,
+      0,
+      rig.bodyPivot.rotation.z + (targetTilt - rig.bodyPivot.rotation.z) * poseAlpha,
+    );
+  };
   const crouchDrop = 0;
+  const isMovingGround = Math.hypot(unit.vx, unit.vz) > 0.35;
 
   if (unit.action === 'carrying') {
     const swing = Math.sin(unit.walkPhase) * 0.58;
     const bob = Math.abs(Math.cos(unit.walkPhase)) * 0.04;
-    rig.bodyPivot.position.y = 0.75 + bob;
-    rig.bodyPivot.rotation.z = -0.14;
-    rig.leftLeg.rotation.z = swing;
-    rig.rightLeg.rotation.z = -swing;
+    smoothBody(0.75 + bob, -0.14);
+    smoothLeg(swing, -swing);
     // Arms braced to support comrade over shoulder
     rig.leftArm.rotation.z = 0.92;
     rig.rightArm.rotation.z = 0.78;
@@ -687,10 +707,8 @@ export function updateSoldierRigAnimation(
     rig.magazineMesh.position.set(0.2, -0.08, 0.018);
   } else if (unit.action === 'healing') {
     const wrap = Math.sin(unit.actionTimer * 12) * 0.32;
-    rig.bodyPivot.position.y = 0.52;
-    rig.bodyPivot.rotation.z = -0.22;
-    rig.leftLeg.rotation.z = 0.42;
-    rig.rightLeg.rotation.z = -0.45;
+    smoothBody(0.52, -0.22);
+    smoothLeg(0.42, -0.45);
     rig.leftArm.rotation.z = 0.65 + wrap;
     rig.rightArm.rotation.z = 0.85 - wrap;
     rig.weaponGroup.position.set(0.1, 0.18, 0.085);
@@ -704,12 +722,12 @@ export function updateSoldierRigAnimation(
   ) {
     const swing = Math.sin(unit.walkPhase) * 0.65;
     const bob = Math.abs(Math.cos(unit.walkPhase)) * 0.05;
-    rig.bodyPivot.position.y = 0.78 + crouchDrop + bob;
-    rig.bodyPivot.rotation.z =
-      unit.action === 'scattering' || unit.action === 'rescuing' ? -0.14 : -0.06;
+    smoothBody(
+      0.78 + crouchDrop + bob,
+      unit.action === 'scattering' || unit.action === 'rescuing' ? -0.14 : -0.06,
+    );
 
-    rig.leftLeg.rotation.z = swing;
-    rig.rightLeg.rotation.z = -swing;
+    smoothLeg(swing, -swing);
     rig.leftArm.rotation.z = -swing * 0.42;
     rig.rightArm.rotation.z = swing * 0.32;
     rig.weaponGroup.position.set(0.18, 0.3, 0.085);
@@ -719,9 +737,9 @@ export function updateSoldierRigAnimation(
   } else if (unit.action === 'bolt_cycling') {
     const p = unit.boltPhase;
     const pull = p < 0.5 ? p * 2 : (1 - p) * 2;
-    rig.bodyPivot.position.y = 0.78 + crouchDrop;
-    rig.leftLeg.rotation.z = 0.14;
-    rig.rightLeg.rotation.z = -0.16;
+    const legSwing = isMovingGround ? Math.sin(unit.walkPhase) * 0.58 : 0.14;
+    smoothBody(0.78 + crouchDrop, isMovingGround ? -0.06 : 0);
+    smoothLeg(legSwing, -legSwing);
 
     rig.rightArm.rotation.z = 0.4 + pull * 0.85;
     rig.leftArm.rotation.z = 0.1;
@@ -733,9 +751,8 @@ export function updateSoldierRigAnimation(
   } else if (unit.action === 'reloading') {
     const p = unit.reloadPhase;
     const dip = Math.sin(p * Math.PI);
-    rig.bodyPivot.position.y = 0.78 + crouchDrop - 0.05 * dip;
-    rig.leftLeg.rotation.z = 0.1;
-    rig.rightLeg.rotation.z = -0.1;
+    smoothBody(0.78 + crouchDrop - 0.05 * dip, 0);
+    smoothLeg(0.1, -0.1);
 
     rig.weaponGroup.position.set(0.16, 0.24 - 0.08 * dip, 0.085);
     rig.weaponGroup.rotation.set(0, 0, -0.45 * dip);
@@ -744,9 +761,10 @@ export function updateSoldierRigAnimation(
     rig.magazineMesh.position.set(0.2, -0.08 - 0.2 * dip, 0.018);
     rig.boltHandle.position.set(0.16, 0.06, 0.028);
   } else {
-    rig.bodyPivot.position.y = 0.78 + crouchDrop;
-    rig.leftLeg.rotation.z = 0.12;
-    rig.rightLeg.rotation.z = -0.14;
+    const swing = isMovingGround ? Math.sin(unit.walkPhase) * 0.62 : 0.12;
+    const bob = isMovingGround ? Math.abs(Math.cos(unit.walkPhase)) * 0.04 : 0;
+    smoothBody(0.78 + crouchDrop + bob, isMovingGround ? -0.06 : 0);
+    smoothLeg(swing, isMovingGround ? -swing : -0.14);
     rig.leftArm.rotation.z = 0.15;
     rig.rightArm.rotation.z = 0.2;
 
@@ -1245,16 +1263,23 @@ export function createFortificationMesh(
       });
     }
 
-    // Double-tiered staggered sandbag parapet on the enemy-facing front (+Z) edge
-    for (let sx = -halfLen + 0.7; sx <= halfLen - 0.7; sx += 1.08) {
-      const bagLow = new THREE.Mesh(_unitBox, mats.sandbag);
-      bagLow.scale.set(0.98, 0.24, 0.52);
-      bagLow.position.set(sx, 0.14, 1.46);
-      bagLow.castShadow = true;
-      bagLow.receiveShadow = true;
-      group.add(bagLow);
+    const frontLadderOffset = Math.min(2.1, halfLen * 0.5);
+    const frontLadderXs = [-frontLadderOffset, frontLadderOffset];
+    const isNearFrontLadder = (xPos: number) =>
+      frontLadderXs.some((lx) => Math.abs(xPos - lx) < 0.58);
 
-      if (Math.abs(sx) < halfLen - 1.1) {
+    // Double-tiered staggered sandbag parapet on the enemy-facing front (+Z) edge, leaving clean gaps at scaling ladders
+    for (let sx = -halfLen + 0.7; sx <= halfLen - 0.7; sx += 1.08) {
+      if (!isNearFrontLadder(sx)) {
+        const bagLow = new THREE.Mesh(_unitBox, mats.sandbag);
+        bagLow.scale.set(0.98, 0.24, 0.52);
+        bagLow.position.set(sx, 0.14, 1.46);
+        bagLow.castShadow = true;
+        bagLow.receiveShadow = true;
+        group.add(bagLow);
+      }
+
+      if (Math.abs(sx) < halfLen - 1.1 && !isNearFrontLadder(sx + 0.24)) {
         const bagTop = new THREE.Mesh(_unitBox, mats.sandbag);
         bagTop.scale.set(0.84, 0.22, 0.44);
         bagTop.position.set(sx + 0.24, 0.34, 1.48);
@@ -1263,14 +1288,45 @@ export function createFortificationMesh(
       }
     }
 
-    // Low rear parados sandbags (-Z) so directional orientation is unmistakable
+    // Low rear parados sandbags (-Z) with central gap for rear entry ladder
     for (let sx = -halfLen + 0.9; sx <= halfLen - 0.9; sx += 1.45) {
+      if (Math.abs(sx) < 0.58) continue;
       const parados = new THREE.Mesh(_unitBox, mats.sandbag);
       parados.scale.set(1.05, 0.16, 0.4);
       parados.position.set(sx, 0.08, -1.42);
       parados.receiveShadow = true;
       group.add(parados);
     }
+
+    // Wooden trench scaling ladders (2 on front parapet +Z, 1 on rear parados -Z)
+    const addTrenchLadder = (lx: number, facingFront: boolean) => {
+      const ladderGroup = new THREE.Group();
+      const dir = facingFront ? 1 : -1;
+      ladderGroup.position.set(lx, -0.18, dir * 1.04);
+      ladderGroup.rotation.x = dir * 0.52;
+
+      [-0.24, 0.24].forEach((rx) => {
+        const rail = new THREE.Mesh(_unitBox, mats.wood);
+        rail.scale.set(0.07, 1.18, 0.07);
+        rail.position.set(rx, 0, 0);
+        rail.castShadow = true;
+        rail.receiveShadow = true;
+        ladderGroup.add(rail);
+      });
+
+      for (let r = 0; r < 5; r++) {
+        const rung = new THREE.Mesh(_unitBox, mats.darkWood);
+        rung.scale.set(0.56, 0.055, 0.08);
+        rung.position.set(0, -0.44 + r * 0.22, 0.02 * dir);
+        rung.castShadow = true;
+        ladderGroup.add(rung);
+      }
+      group.add(ladderGroup);
+    };
+
+    frontLadderXs.forEach((lx) => addTrenchLadder(lx, true));
+    addTrenchLadder(0, false);
+
     return group;
   }
 

@@ -132,15 +132,7 @@ export function createInitialMapLayout(mapId: MapId): {
     return seed / 4294967296;
   };
 
-  // Initial craters in No Man's Land
-  const craterCount = mapId === 'somme' ? 18 : mapId === 'passchendaele' ? 22 : mapId === 'verdun' ? 14 : 7;
-  for (let i = 0; i < craterCount; i++) {
-    const x = (rand() - 0.5) * 52;
-    const z = (rand() - 0.5) * 54;
-    const radius = 2.0 + rand() * 2.4;
-    const depth = 0.65 + rand() * 0.65;
-    craters.push({ x, z, radius, depth });
-  }
+  // Build fortifications first so craters & props stay clear of trenches/walls/wire
 
   // Opposing starter trenches (Allies on -X face +X toward Central; Central on +X face -X toward Allies)
   const trenchZOffsets = [-16, -5, 6, 17];
@@ -264,15 +256,38 @@ export function createInitialMapLayout(mapId: MapId): {
     );
   }
 
+  const isClearOfFortifications = (x: number, z: number, pad: number) =>
+    fortifications.every((f) => {
+      const dist = Math.hypot(x - f.x, z - f.z);
+      const minClear = (f.kind === 'trench' ? 4.4 : 3.2) + pad;
+      return dist >= minClear;
+    });
+
+  // Initial craters in No Man's Land (kept clear of starter trenches & fortifications)
+  const craterCount = mapId === 'somme' ? 18 : mapId === 'passchendaele' ? 22 : mapId === 'verdun' ? 14 : 7;
+  for (let i = 0; i < craterCount * 3 && craters.length < craterCount; i++) {
+    const x = (rand() - 0.5) * 34;
+    const z = (rand() - 0.5) * 54;
+    const radius = 2.0 + rand() * 2.4;
+    const depth = 0.65 + rand() * 0.65;
+    if (!isClearOfFortifications(x, z, radius * 0.55)) continue;
+    craters.push({ x, z, radius, depth });
+  }
+
+  const isClearForProp = (x: number, z: number, radius: number) =>
+    isClearOfFortifications(x, z, radius) &&
+    props.every((p) => Math.hypot(x - p.x, z - p.z) >= radius + 2.2);
+
   // Destructible Terrain Props (trees, ruins, crates, telegraph poles)
   const treeCount = mapId === 'belleau' ? 28 : mapId === 'passchendaele' ? 14 : mapId === 'somme' ? 10 : 8;
-  for (let i = 0; i < treeCount; i++) {
+  for (let i = 0; i < treeCount * 3 && props.length < treeCount; i++) {
     const x = (rand() - 0.5) * 86;
     const z = (rand() - 0.5) * 58;
     // Keep center lane fairly open for sightlines unless belleau
     if (mapId !== 'belleau' && Math.abs(x) < 12 && Math.abs(z) < 8) continue;
+    if (!isClearForProp(x, z, 1.4)) continue;
     props.push({
-      id: `prop-tree-${i}`,
+      id: `prop-tree-${props.length}`,
       kind: 'tree',
       x,
       y: 0,
@@ -289,11 +304,13 @@ export function createInitialMapLayout(mapId: MapId): {
   }
 
   const ruinCount = mapId === 'verdun' ? 10 : 5;
-  for (let i = 0; i < ruinCount; i++) {
+  let placedRuins = 0;
+  for (let i = 0; i < ruinCount * 4 && placedRuins < ruinCount; i++) {
     const x = (rand() - 0.5) * 60;
     const z = (rand() - 0.5) * 52;
+    if (!isClearForProp(x, z, 2.1)) continue;
     props.push({
-      id: `prop-ruin-${i}`,
+      id: `prop-ruin-${placedRuins}`,
       kind: 'ruin_wall',
       x,
       y: 0,
@@ -307,14 +324,17 @@ export function createInitialMapLayout(mapId: MapId): {
       fallDir: rand() * Math.PI * 2,
       materialType: 'stone',
     });
+    placedRuins++;
   }
 
-  for (let i = 0; i < 8; i++) {
+  let placedCrates = 0;
+  for (let i = 0; i < 30 && placedCrates < 8; i++) {
     const x = (rand() - 0.5) * 70;
     const z = (rand() - 0.5) * 54;
+    if (!isClearForProp(x, z, 1.4)) continue;
     props.push({
-      id: `prop-crate-${i}`,
-      kind: i % 3 === 0 ? 'telegraph_pole' : 'crate',
+      id: `prop-crate-${placedCrates}`,
+      kind: placedCrates % 3 === 0 ? 'telegraph_pole' : 'crate',
       x,
       y: 0,
       z,
@@ -327,6 +347,7 @@ export function createInitialMapLayout(mapId: MapId): {
       fallDir: rand() * Math.PI * 2,
       materialType: 'wood',
     });
+    placedCrates++;
   }
 
   return { craters, fortifications, props };

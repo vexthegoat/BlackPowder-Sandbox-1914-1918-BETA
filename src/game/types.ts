@@ -157,6 +157,7 @@ export interface Unit {
   scatterTargetX: number | null;
   scatterTargetZ: number | null;
   isSplittingFromArtillery: boolean;
+  artillerySplitTimer: number;
   inTrench: boolean;
   hitFlashTimer: number;
   muzzleFlashTimer: number;

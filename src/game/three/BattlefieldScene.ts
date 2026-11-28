@@ -940,7 +940,7 @@ export class BattlefieldScene {
           this.scene.add(rig.root);
         }
         rig.selectionRing.visible = u.id === this.selectedUnitId;
-        updateSoldierRigAnimation(rig, u, this.camera.quaternion, this._camRight);
+        updateSoldierRigAnimation(rig, u, this.camera.quaternion, this._camRight, dt);
       }
     }
 
@@ -1368,7 +1368,7 @@ export class BattlefieldScene {
     this._cursorQuat.setFromUnitVectors(this._upVec, this._normalVec);
 
     this.placementCursor.visible = true;
-    this.placementCursor.position.set(pt.x, pt.y + 0.06, pt.z);
+    this.placementCursor.position.set(pt.x, pt.y + 0.09, pt.z);
     this.placementCursor.quaternion.copy(this._cursorQuat);
 
     if (this.activeTool === 'artillery_strike') {

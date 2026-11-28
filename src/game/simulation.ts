@@ -296,6 +296,7 @@ export class BattlefieldSimulation {
       scatterTargetX: null,
       scatterTargetZ: null,
       isSplittingFromArtillery: false,
+      artillerySplitTimer: 0,
       inTrench: isPlane ? false : isPointInTrench(x, z, this.fortifications),
       hitFlashTimer: 0,
       muzzleFlashTimer: 0,
@@ -512,7 +513,7 @@ export class BattlefieldSimulation {
       }
     }
 
-    // 20% chance NPC wounded rescue pairing pass (runs once per wound episode)
+    // 45% chance NPC wounded rescue pairing pass (runs once per wound episode)
     for (let i = 0; i < this.units.length; i++) {
       const w = this.units[i];
       if (w.rescueCooldown > 0) w.rescueCooldown = Math.max(0, w.rescueCooldown - dt);
@@ -571,6 +572,7 @@ export class BattlefieldSimulation {
       if (u.firingTimer > 0) u.firingTimer = Math.max(0, u.firingTimer - dt);
       if (u.recoilOffset > 0) u.recoilOffset = Math.max(0, u.recoilOffset - dt * 6);
       if (u.wallDetourTimer > 0) u.wallDetourTimer = Math.max(0, u.wallDetourTimer - dt);
+      if (u.artillerySplitTimer > 0) u.artillerySplitTimer = Math.max(0, u.artillerySplitTimer - dt);
 
       // Update Officer reload boost aura (friendly units within 20m of a living Officer reload 85% faster)
       if (u.kind !== 'biplane') {
@@ -706,16 +708,15 @@ export class BattlefieldSimulation {
         u.fireCooldown = Math.max(0, u.fireCooldown - dt);
       }
 
-      // Handle Bolt-Action cycling animation timer
-      if (u.action === 'bolt_cycling') {
+      // Handle Bolt-Action cycling animation timer (soldiers can cycle bolts while running!)
+      const isBoltCycling = u.action === 'bolt_cycling';
+      if (isBoltCycling) {
         u.actionTimer -= dt;
         u.boltPhase = 1 - Math.max(0, u.actionTimer / Math.max(0.05, u.stats.boltCycleTime));
         if (u.actionTimer <= 0) {
           u.action = 'idle';
           u.boltPhase = 0;
         }
-        u.y = this.getStandHeightAt(u.x, u.z);
-        continue;
       }
 
       // Handle Reloading animation timer (arms injury slows reload; nearby Officer boosts reload!)
@@ -730,8 +731,18 @@ export class BattlefieldSimulation {
           u.action = 'idle';
           u.reloadPhase = 0;
         }
-        u.y = this.getStandHeightAt(u.x, u.z);
-        continue;
+        // Defending units or stationary units hold position while reloading; attacking units outside cover jog forward smoothly
+        const attackJogReload =
+          this.teamStance[u.faction] === 'attack' &&
+          !u.inTrench &&
+          u.kind !== 'artillery' &&
+          u.kind !== 'mortar';
+        if (!attackJogReload) {
+          u.vx = 0;
+          u.vz = 0;
+          u.y = this.getStandHeightAt(u.x, u.z);
+          continue;
+        }
       }
 
       // NPC Wounded Rescue & Field Healing States
@@ -986,12 +997,21 @@ export class BattlefieldSimulation {
       }
 
       // Trigger reload if magazine empty
-      if (u.ammoInMag <= 0) {
+      if (u.ammoInMag <= 0 && u.action !== 'reloading') {
         u.action = 'reloading';
         u.actionTimer = u.stats.reloadTime;
         u.reloadPhase = 0;
-        u.y = this.getStandHeightAt(u.x, u.z);
-        continue;
+        const attackJogReload =
+          this.teamStance[u.faction] === 'attack' &&
+          !u.inTrench &&
+          u.kind !== 'artillery' &&
+          u.kind !== 'mortar';
+        if (!attackJogReload) {
+          u.vx = 0;
+          u.vz = 0;
+          u.y = this.getStandHeightAt(u.x, u.z);
+          continue;
+        }
       }
 
       // Find nearest living enemy within awareness range
@@ -1020,18 +1040,23 @@ export class BattlefieldSimulation {
       // Autonomous "mind their own" goal selection
       let autonomousVec: { x: number; z: number } | null = null;
       let autonomousWantsStop = false;
+      const stance = this.teamStance[u.faction];
       const needsAid =
-        (u.health.blood < 62 || u.health.bleedRate > 1.8) &&
+        (stance === 'defend'
+          ? u.health.blood < 62 || u.health.bleedRate > 1.8
+          : u.health.blood < 42) &&
         u.kind !== 'artillery' &&
         u.kind !== 'mortar';
 
       if (needsAid) {
         let bestAidX: number | null = null;
         let bestAidZ: number | null = null;
-        let bestAidD = 26;
+        let bestAidD = stance === 'attack' ? 16 : 26;
         for (const f of this.fortifications) {
           if (f.hp <= 0) continue;
-          if (f.kind === 'supply_crate' || f.kind === 'trench') {
+          const validAid =
+            f.kind === 'supply_crate' || (stance === 'defend' && f.kind === 'trench');
+          if (validAid) {
             const d = Math.hypot(f.x - u.x, f.z - u.z);
             if (d < bestAidD) {
               bestAidD = d;
@@ -1050,12 +1075,24 @@ export class BattlefieldSimulation {
         }
       }
 
-      const stance = this.teamStance[u.faction];
+      let hasEnemyToCharge = bestTarget !== null;
 
       if (!autonomousVec && !bestTarget && u.kind !== 'artillery' && u.kind !== 'mortar') {
         if (stance === 'defend') {
           // Defending team goes out to the nearest friendly-side trench cover and holds its defensive line
-          if (!u.inTrench) {
+          let insideCenteredTrench = false;
+          for (const f of this.fortifications) {
+            if (f.hp <= 0 || f.kind !== 'trench') continue;
+            const cos = Math.cos(-f.rotation);
+            const sin = Math.sin(-f.rotation);
+            const lx = (u.x - f.x) * cos - (u.z - f.z) * sin;
+            const lz = (u.x - f.x) * sin + (u.z - f.z) * cos;
+            if (Math.abs(lx) <= f.length * 0.5 - 0.6 && Math.abs(lz) <= 0.72) {
+              insideCenteredTrench = true;
+              break;
+            }
+          }
+          if (!insideCenteredTrench) {
             let nearTrenchX: number | null = null;
             let nearTrenchZ: number | null = null;
             let nearTrenchD = 52.0;
@@ -1073,8 +1110,8 @@ export class BattlefieldSimulation {
               u.aiGoal = 'seek_cover';
               const rawD = Math.hypot(nearTrenchX - u.x, nearTrenchZ - u.z) || 1;
               autonomousVec = {
-                x: ((nearTrenchX - u.x) / rawD) * 0.85,
-                z: ((nearTrenchZ - u.z) / rawD) * 0.85,
+                x: ((nearTrenchX - u.x) / rawD) * 0.9,
+                z: ((nearTrenchZ - u.z) / rawD) * 0.9,
               };
             } else {
               u.aiGoal = 'idle_patrol';
@@ -1108,66 +1145,29 @@ export class BattlefieldSimulation {
           }
 
           if (longRangeEnemy && longRangeDist > 1.5) {
+            hasEnemyToCharge = true;
             u.aiGoal = 'engage';
             autonomousVec = {
               x: ((longRangeEnemy.x - u.x) / longRangeDist) * 0.95,
               z: ((longRangeEnemy.z - u.z) / longRangeDist) * 0.95,
             };
           } else {
-            // No enemies yet: troops can go out to nearby trenches or patrol across sectors
-            if (!u.inTrench && u.aiPersonality !== 'aggressive') {
-              let nearTrenchX: number | null = null;
-              let nearTrenchZ: number | null = null;
-              let nearTrenchD = 26.0;
-              for (const f of this.fortifications) {
-                if (f.hp <= 0 || f.kind !== 'trench') continue;
-                const d = Math.hypot(f.x - u.x, f.z - u.z);
-                if (d < nearTrenchD) {
-                  nearTrenchD = d;
-                  nearTrenchX = f.x;
-                  nearTrenchZ = f.z;
-                }
-              }
-              if (nearTrenchX !== null && nearTrenchZ !== null) {
-                u.aiGoal = 'seek_cover';
-                const d = nearTrenchD || 1;
-                autonomousVec = {
-                  x: ((nearTrenchX - u.x) / d) * 0.78,
-                  z: ((nearTrenchZ - u.z) / d) * 0.78,
-                };
-              }
-            }
-
-            if (!autonomousVec) {
-              u.aiGoal = u.inTrench ? 'seek_cover' : 'idle_patrol';
-              u.wanderCooldown -= dt;
-              if (u.wanderX !== null && u.wanderZ !== null) {
-                const wd = Math.hypot(u.wanderX - u.x, u.wanderZ - u.z);
-                if (wd < 1.1) {
-                  u.wanderX = null;
-                  u.wanderZ = null;
-                  u.wanderCooldown = 2.0 + this.rand() * 3.0;
-                  autonomousWantsStop = true;
-                } else {
-                  autonomousVec = {
-                    x: ((u.wanderX - u.x) / wd) * 0.62,
-                    z: ((u.wanderZ - u.z) / wd) * 0.62,
-                  };
-                }
-              } else if (u.wanderCooldown <= 0) {
-                const ang = this.rand() * Math.PI * 2;
-                const rad = 5.0 + this.rand() * 8.0;
-                u.wanderX = Math.max(-halfW + 3, Math.min(halfW - 3, u.x + Math.cos(ang) * rad));
-                u.wanderZ = Math.max(-halfD + 3, Math.min(halfD - 3, u.z + Math.sin(ang) * rad));
-              } else {
-                autonomousWantsStop = true;
-              }
-            }
+            // No enemies yet: attacking units hold ready facing the enemy front without running backward into trenches
+            u.aiGoal = u.inTrench ? 'seek_cover' : 'idle_patrol';
+            autonomousWantsStop = true;
           }
         }
       } else if (bestTarget && !autonomousVec) {
         u.aiGoal = 'engage';
       }
+
+      // Check whether an airborne shell is actually incoming nearby vs static enemy artillery
+      const incomingShellThreat = this.projectiles.some((p) => {
+        if (!p.alive || (p.kind !== 'shell' && p.kind !== 'mortar_shell')) return false;
+        const predX = p.x + p.vx * 0.85;
+        const predZ = p.z + p.vz * 0.85;
+        return Math.min(Math.hypot(u.x - p.x, u.z - p.z), Math.hypot(u.x - predX, u.z - predZ)) < 18;
+      });
 
       // Compute AI steering (includes splitting up from enemy artillery & unified wall/model avoidance!)
       const steering = computeUnitAISteering(
@@ -1181,8 +1181,12 @@ export class BattlefieldSimulation {
         autonomousVec,
         stance,
       );
-      u.isSplittingFromArtillery = steering.splitting;
-      if (u.isSplittingFromArtillery) u.aiGoal = 'scatter';
+      if (steering.splitting) {
+        u.artillerySplitTimer = 1.15;
+      }
+      // Urgent artillery sprint/scatter only for incoming shells or tight overlap; smooth separation otherwise
+      u.isSplittingFromArtillery = incomingShellThreat || (steering.splitting && u.artillerySplitTimer > 0.85);
+      if (incomingShellThreat) u.aiGoal = 'scatter';
 
       const effectiveRange = Math.min(u.stats.range, fogVisionLimit);
       const canShootTarget =
@@ -1190,21 +1194,87 @@ export class BattlefieldSimulation {
         bestDist <= effectiveRange &&
         !(u.kind === 'artillery' && bestDist < 10);
 
-      // Defending units hold their position/cover while firing; attacking units always advance out of trenches!
+      // Defending units hold their position/cover while firing; attacking infantry run until reaching
+      // a forward/enemy trench or closing very close to the enemy!
       const holdingDefensiveGround = stance === 'defend';
+      const closeCombatDist =
+        u.kind === 'artillery' || u.kind === 'mortar'
+          ? effectiveRange
+          : u.kind === 'assault'
+            ? 3.8
+            : u.kind === 'machinegunner'
+              ? 9.5
+              : 5.5;
+      const reachedAssaultTrench =
+        u.inTrench &&
+        bestTarget !== null &&
+        (bestDist <= 18.0 || (u.faction === 'entente' ? u.x > -4 : u.x < 4));
+      const infantryNeedsAdvance =
+        bestTarget !== null && !reachedAssaultTrench && bestDist > closeCombatDist;
 
       const shouldMove =
-        u.isSplittingFromArtillery ||
+        incomingShellThreat ||
+        steering.splitting ||
         autonomousVec !== null ||
         (u.wallDetourTimer > 0 && !holdingDefensiveGround) ||
         (!autonomousWantsStop &&
           !holdingDefensiveGround &&
-          (!canShootTarget || (u.kind === 'assault' && bestDist > 6.5)));
+          (!canShootTarget || infantryNeedsAdvance));
 
-      if (shouldMove && (Math.abs(steering.dirX) > 0.05 || Math.abs(steering.dirZ) > 0.05)) {
-        const speed = calculateMovementSpeed(u, this.weather, cfg.mudFactor);
-        u.vx = steering.dirX * speed;
-        u.vz = steering.dirZ * speed;
+      // Gentle ladder guidance when climbing out of a trench toward an objective/enemy
+      let steerX = steering.dirX;
+      let steerZ = steering.dirZ;
+      if (shouldMove && u.inTrench && u.kind !== 'artillery' && u.kind !== 'mortar') {
+        for (const f of this.fortifications) {
+          if (f.hp <= 0 || f.kind !== 'trench') continue;
+          const cos = Math.cos(-f.rotation);
+          const sin = Math.sin(-f.rotation);
+          const lx = (u.x - f.x) * cos - (u.z - f.z) * sin;
+          const lz = (u.x - f.x) * sin + (u.z - f.z) * cos;
+          const halfLen = f.length * 0.5;
+          if (Math.abs(lx) <= halfLen && Math.abs(lz) <= 1.25) {
+            const localVelZ = steerX * sin + steerZ * cos;
+            const localVelX = steerX * cos - steerZ * sin;
+            const exitingFront = lz > 0.35 && localVelZ > 0.25;
+            const exitingRear = lz < -0.35 && localVelZ < -0.25;
+            if (exitingFront || exitingRear) {
+              const frontOffset = Math.min(2.1, halfLen * 0.5);
+              const ladderLx = exitingFront
+                ? Math.abs(lx - frontOffset) < Math.abs(lx + frontOffset)
+                  ? frontOffset
+                  : -frontOffset
+                : 0;
+              const dLx = ladderLx - lx;
+              if (Math.abs(dLx) > 0.45 && Math.abs(dLx) < 3.4) {
+                const nLx = localVelX + Math.sign(dLx) * 0.55;
+                const invCos = Math.cos(f.rotation);
+                const invSin = Math.sin(f.rotation);
+                const wx = nLx * invCos - localVelZ * invSin;
+                const wz = nLx * invSin + localVelZ * invCos;
+                const wLen = Math.hypot(wx, wz) || 1;
+                steerX = wx / wLen;
+                steerZ = wz / wLen;
+              }
+            }
+            break;
+          }
+        }
+      }
+
+      if (shouldMove && (Math.abs(steerX) > 0.05 || Math.abs(steerZ) > 0.05)) {
+        const isCharging =
+          stance === 'attack' &&
+          hasEnemyToCharge &&
+          u.kind !== 'artillery' &&
+          u.kind !== 'mortar' &&
+          (infantryNeedsAdvance || (!bestTarget && autonomousVec !== null));
+        const reloadJogFactor = u.action === 'reloading' ? 0.65 : 1.0;
+        const speed =
+          calculateMovementSpeed(u, this.weather, cfg.mudFactor) *
+          (isCharging ? 1.24 : 1.0) *
+          reloadJogFactor;
+        u.vx = steerX * speed;
+        u.vz = steerZ * speed;
         const prevX = u.x;
         const prevZ = u.z;
         const nextX = prevX + u.vx * dt;
@@ -1223,12 +1293,12 @@ export class BattlefieldSimulation {
         u.z = resolved.z;
 
         const movedDist = Math.hypot(u.x - prevX, u.z - prevZ);
-        if (resolved.collided || movedDist < speed * dt * 0.52) {
+        if (resolved.collided || movedDist < speed * dt * 0.48) {
           u.stuckTimer += dt;
-          if (u.stuckTimer > 0.28) {
-            u.wallDetourTimer = 1.25;
+          if (u.stuckTimer > 0.32) {
+            u.wallDetourTimer = 1.45;
           }
-          if (u.stuckTimer > 0.85) {
+          if (u.stuckTimer > 1.85) {
             u.flankDir *= -1;
             u.stuckTimer = 0;
             u.wanderX = null;
@@ -1239,30 +1309,42 @@ export class BattlefieldSimulation {
         }
 
         u.walkPhase += movedDist * 2.9;
-        if (u.firingTimer <= 0) {
-          u.action = u.isSplittingFromArtillery ? 'scattering' : 'walking';
+        if (u.firingTimer <= 0 && u.action !== 'bolt_cycling' && u.action !== 'reloading') {
+          u.action = incomingShellThreat || isCharging ? 'scattering' : 'walking';
         }
 
-        if (movedDist > 0.002) {
+        if (movedDist > 0.015) {
           const moveYaw = Math.atan2(-(u.z - prevZ), u.x - prevX);
-          u.facing = lerpAngle(u.facing, moveYaw, dt * 8.5);
+          u.facing = lerpAngle(u.facing, moveYaw, dt * 8.0);
         }
       } else {
         u.vx = 0;
         u.vz = 0;
-        if (bestTarget) {
-          const targetYaw = Math.atan2(-(bestTarget.z - u.z), bestTarget.x - u.x);
-          u.facing = lerpAngle(u.facing, targetYaw, dt * 11.0);
-          u.action = u.firingTimer > 0 ? 'firing' : 'aiming';
-        } else {
-          u.action = u.inTrench ? 'in_cover' : 'idle';
+        if (u.action !== 'bolt_cycling' && u.action !== 'reloading') {
+          if (bestTarget) {
+            const targetYaw = Math.atan2(-(bestTarget.z - u.z), bestTarget.x - u.x);
+            u.facing = lerpAngle(u.facing, targetYaw, dt * 11.0);
+            u.action = u.firingTimer > 0 ? 'firing' : 'aiming';
+          } else {
+            const frontYaw = u.faction === 'entente' ? 0 : Math.PI;
+            u.facing = lerpAngle(u.facing, frontYaw, dt * 6.0);
+            u.action = u.inTrench ? 'in_cover' : 'idle';
+          }
         }
       }
 
       u.y = this.getStandHeightAt(u.x, u.z);
 
       // Melee bayonet check for close-quarters assault/rifleman
-      if (bestTarget && bestTarget.kind !== 'biplane' && bestDist < 2.1 && u.stats.meleeBonus > 0 && u.fireCooldown <= 0) {
+      if (
+        bestTarget &&
+        bestTarget.kind !== 'biplane' &&
+        bestDist < 2.1 &&
+        u.stats.meleeBonus > 0 &&
+        u.fireCooldown <= 0 &&
+        u.action !== 'bolt_cycling' &&
+        u.action !== 'reloading'
+      ) {
         const hit = applyBulletHit(
           bestTarget.health,
           u.stats.meleeBonus,
@@ -1290,8 +1372,22 @@ export class BattlefieldSimulation {
         continue;
       }
 
-      // Fire weapon!
-      if (canShootTarget && bestTarget && u.fireCooldown <= 0 && !u.isSplittingFromArtillery) {
+      // Fire weapon! Charging attackers sprint first and open fire once inside 20m or in a trench
+      const inChargingFireWindow =
+        stance !== 'attack' ||
+        u.kind === 'artillery' ||
+        u.kind === 'mortar' ||
+        reachedAssaultTrench ||
+        bestDist <= 20;
+      if (
+        canShootTarget &&
+        bestTarget &&
+        inChargingFireWindow &&
+        u.fireCooldown <= 0 &&
+        !incomingShellThreat &&
+        u.action !== 'bolt_cycling' &&
+        u.action !== 'reloading'
+      ) {
         this.fireUnitWeapon(u, bestTarget);
       }
     }

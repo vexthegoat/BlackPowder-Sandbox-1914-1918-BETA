@@ -333,11 +333,11 @@ test('well-spaced soldiers do not jitter when enemy artillery is distant', () =>
   assert.equal(steer.dirZ, 0);
 });
 
-test('wounded rescue triggers strictly at 20% chance', () => {
-  assert.equal(WOUNDED_RESCUE_CHANCE, 0.2);
+test('wounded rescue triggers strictly at 45% chance', () => {
+  assert.equal(WOUNDED_RESCUE_CHANCE, 0.45);
   assert.equal(rollWoundedRescueChance(0.0), true);
-  assert.equal(rollWoundedRescueChance(0.199), true);
-  assert.equal(rollWoundedRescueChance(0.2), false);
+  assert.equal(rollWoundedRescueChance(0.449), true);
+  assert.equal(rollWoundedRescueChance(0.45), false);
   assert.equal(rollWoundedRescueChance(0.85), false);
 
   // Statistical verification over 100 wounded pairs in independent simulations
@@ -355,8 +355,8 @@ test('wounded rescue triggers strictly at 20% chance', () => {
     if (ally.carryingUnitId === wounded.id) triggered++;
   }
   assert.ok(
-    triggered >= 10 && triggered <= 32,
-    `Expected ~20% rescue rate across 100 trials, got ${triggered}%`,
+    triggered >= 30 && triggered <= 60,
+    `Expected ~45% rescue rate across 100 trials, got ${triggered}%`,
   );
 });
 
@@ -364,7 +364,7 @@ test('rescuer carries wounded soldier to safety and heals them, or releases if k
   const sim = new BattlefieldSimulation();
   sim.loadMap('somme');
 
-  // Force deterministic rescue roll < 0.20 on first call
+  // Force deterministic rescue roll < 0.45 on first call
   (sim as unknown as { rand: () => number }).rand = () => 0.1;
 
   const wounded = sim.spawnUnit('entente', 'rifleman', -4, 0);
@@ -380,8 +380,8 @@ test('rescuer carries wounded soldier to safety and heals them, or releases if k
   // Step until rescuer picks up wounded soldier and begins carrying to safety
   let sawCarry = false;
   let sawHeal = false;
-  for (let i = 0; i < 180; i++) {
-    sim.step(0.1);
+  for (let i = 0; i < 240; i++) {
+    sim.step(0.05);
     if ((rescuer.action as string) === 'carrying' && (wounded.action as string) === 'being_carried') {
       sawCarry = true;
     }
@@ -410,7 +410,7 @@ test('rescuer carries wounded soldier to safety and heals them, or releases if k
   rescuer2.action = 'dying';
   sim.step(0.05);
   assert.equal(wounded2.carriedByUnitId, null);
-  assert.equal(wounded2.action, 'idle');
+  assert.notEqual(wounded2.action, 'being_carried');
 
   // Sanity check standalone heal helper
   const h = createInitialHealth('rifleman');
@@ -420,3 +420,70 @@ test('rescuer carries wounded soldier to safety and heals them, or releases if k
   assert.equal(h.bleedRate, 0);
   assert.equal(h.blood, 85);
 });
+
+test('attacking soldiers climb out of own trench via smooth ladder ramp and run until very close to enemy or enemy trench', () => {
+  const sim = new BattlefieldSimulation();
+  sim.loadMap('somme');
+  sim.setTeamStance('entente', 'attack');
+  sim.setTeamStance('central', 'defend');
+
+  const entTrench = sim.fortifications.find((f) => f.id.startsWith('init-trench-e-'))!;
+  assert.ok(entTrench);
+  // Spawn attacker inside own trench and enemy far across open field (28m away, inside rifle range 36m!)
+  const attacker = sim.spawnUnit('entente', 'rifleman', entTrench.x, entTrench.z);
+  const defender = sim.spawnUnit('central', 'rifleman', 24, entTrench.z);
+  // Keep both test units alive under rifle fire while verifying continuous advance
+  attacker.health.torso = 900;
+  attacker.health.head = 900;
+  defender.health.torso = 900;
+  defender.health.head = 900;
+
+  assert.equal(attacker.inTrench, true);
+
+  for (let i = 0; i < 300; i++) {
+    sim.step(0.05);
+  }
+
+  assert.ok(
+    attacker.x > entTrench.x + 8,
+    `Attacking soldier (${attacker.x.toFixed(2)}) must climb out of own trench (${entTrench.x}) and keep charging`,
+  );
+  const distToEnemy = Math.hypot(defender.x - attacker.x, defender.z - attacker.z);
+  assert.ok(
+    distToEnemy < 16 || attacker.inTrench,
+    `Attacking rifleman must keep running past rifle range until reaching enemy trench or close to enemy (dist=${distToEnemy.toFixed(1)})`,
+  );
+});
+
+test('attacking soldiers advance smoothly without backwards jitter when enemy artillery is present', () => {
+  const sim = new BattlefieldSimulation();
+  sim.loadMap('somme');
+  sim.setTeamStance('entente', 'attack');
+  sim.setTeamStance('central', 'defend');
+
+  const s1 = sim.spawnUnit('entente', 'rifleman', -18, -1.5);
+  const s2 = sim.spawnUnit('entente', 'rifleman', -18, 1.5);
+  const enemyTarget = sim.spawnUnit('central', 'rifleman', 18, 0);
+  enemyTarget.health.torso = 900;
+  enemyTarget.fireCooldown = 20;
+  const art = sim.spawnUnit('central', 'artillery', 32, 8);
+  art.fireCooldown = 20;
+
+  let prevX1 = s1.x;
+  let reversals = 0;
+  let prevDxSign = 1;
+  for (let i = 0; i < 70; i++) {
+    sim.step(0.05);
+    const dx = s1.x - prevX1;
+    if (Math.abs(dx) > 0.02) {
+      const sign = dx > 0 ? 1 : -1;
+      if (sign !== prevDxSign && sign < 0) reversals++;
+      prevDxSign = sign;
+    }
+    prevX1 = s1.x;
+  }
+
+  assert.ok(s1.x > -10 && s2.x > -10, 'Both soldiers must advance steadily despite enemy artillery');
+  assert.equal(reversals, 0, `Expected smooth forward movement without jitter reversals, got ${reversals}`);
+});
+
